@@ -1,0 +1,21 @@
+# Local builds and release archives
+*.exe
+*.dll
+*.zip
+*.test
+*.test.exe
+/dist/
+/build/
+__pycache__/
+*.pyc
+.venv/
+# Local/editor/OS state
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Runtime files (keep personal preferences out of source control)
+settings-v*.json
+auto-capture-v*.txt
+overlay-v*.json
+RadioPad-version.txt

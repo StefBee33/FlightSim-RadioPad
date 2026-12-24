@@ -1,2 +1,12 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Preserve native bridge payload byte-for-byte; layout.json records exact sizes.
+/radiopad-msfs2024-baro-bridge/** -text
+*.ico -text
+# Consistent source line endings without modifying upstream notice files.
+*.go text eol=lf
+*.py text eol=lf
+*.cjs text eol=lf
+*.html text eol=lf
+*.md text eol=lf
+/third-party/** -text
+/LICENSE -text
+/SIMCONNECT-EXCEPTION.txt text eol=lf

@@ -1,0 +1,15 @@
+{
+  "dependencies": [],
+  "content_type": "CUSTOM",
+  "title": "RadioPad MSFS 2024 BARO Bridge",
+  "manufacturer": "",
+  "creator": "RadioPad",
+  "package_version": "0.3.0",
+  "minimum_game_version": "1.0.0",
+  "release_notes": {
+    "neutral": {
+      "LastUpdate": "",
+      "OlderHistory": ""
+    }
+  }
+}

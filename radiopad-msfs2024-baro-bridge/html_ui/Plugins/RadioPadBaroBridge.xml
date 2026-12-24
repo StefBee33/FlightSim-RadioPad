@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Plugins>
+  <Plugin target="AS1000v2_PFD">coui://html_ui/RadioPad/BaroBridge.js</Plugin>
+</Plugins>

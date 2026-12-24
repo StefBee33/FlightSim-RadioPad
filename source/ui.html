@@ -1,0 +1,399 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026/2027 StefBee33
+     SPDX-License-Identifier: GPL-3.0-or-later
+     See LICENSE and LICENSE-NOTICE.md. -->
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RadioPad · COM/NAV/XPDR/BARO</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#171b20;color:#e3e8ec}body{max-width:510px;margin:12px auto;padding:0 12px}header{display:flex;align-items:center;justify-content:space-between;gap:12px}h1{font-size:21px;margin:8px 0}button{font:inherit;border:1px solid #6b8190;border-radius:4px;padding:5px 10px;background:#283744;color:#edf0f3}button:disabled{opacity:.55}.row,.labels{display:grid;grid-template-columns:1.1em 4.2em 1fr 1fr;gap:8px;padding:8px;border-bottom:1px solid #343d46;align-items:center}.radio-name{display:inline-flex;align-items:center;gap:.45em}.audio-marks{display:flex;gap:.38em;font:600 .68em system-ui;line-height:1.15}.audio-marks span{color:#8796a2}.audio-marks .rx-on,.audio-marks .dme-active{color:#c1e9be}.audio-marks .mic-on{color:#ffdc94}.radio-name .hold-led{visibility:hidden;color:#ffdc94;font-size:.68em;line-height:1}.radio-name .hold-lit{visibility:visible}.dme-value{font-size:.92em;white-space:nowrap}.labels{color:#a7b3bd;font-size:.81em}.num{text-align:right;font:1.14em ui-monospace,Consolas,monospace;color:#c5eac5}.selected{background:#304657}.num.editing,.num.rejected{color:#ffd380}.num.editing{position:relative}.num.editing::after{content:'';position:absolute;right:-4px;top:15%;bottom:15%;width:1px;background:currentColor}#entry{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:0}#status{min-height:2.6em;color:#d5dce2;margin:8px 0}#sim-picker{margin:.5em 0;display:grid;gap:.45em}#sim-picker[hidden],#change-sim[hidden]{display:none}#sim-picker button{text-align:left}#sim-picker small{display:block}#change-sim{font-size:.8em;margin-top:.4em}small{color:#aeb9c4}#sim{color:#aeb9c4;font-size:.85em}
+.baro-badge{min-height:1.15em}.audio-marks .baro-status{color:#c1e9be}.audio-marks .baro-status.read-only{color:#a7b3bd}.baro-row .num{font-size:.98em;white-space:nowrap}
+</style>
+<header><div><h1>RadioPad</h1><span id="sim">Connecting…</span></div><button id="arm" disabled>Arm</button></header>
+<div id="native" style="font-size:.85em" hidden></div><div id="native-reason" style="font-size:.77em" hidden></div><button id="change-sim" hidden>Select simulator</button>
+<section id="sim-picker" aria-label="Select simulator" hidden></section>
+<main id="radios" aria-label="Radios and transponder">
+<div class="labels"><span></span><span>RADIO</span><span style="text-align:right">ACTIVE</span><span style="text-align:right">STANDBY</span></div>
+</main>
+<p id="entry" aria-live="polite"></p>
+<p id="status" role="status">Waiting for simulator data…</p>
+<script>
+'use strict';
+const key=location.hash.slice(1), names=['COM1','COM2','NAV1','NAV2','XPDR','DME','BARO'];
+const xpdrRow=4,dmeRow=5,baroRow=6;
+const $=id=>document.getElementById(id);
+let selection=0, digits='', state=null,last=0, writing=false, reading=null, focusVersion=0, blocked=false, rejected=false, notice='', minus=null;
+let fastNative=null, streamingNative=false;
+function nativeDisplay(){return state?.native?.enabled?(fastNative||state.native):null}
+async function followNative(){
+ streamingNative=true;
+ while(state?.native?.enabled){
+  const abort=new AbortController();
+  let deadline=setTimeout(()=>abort.abort(),9000), reader;
+  try{
+   const r=await fetch('/native-view',{headers:{'X-RadioPad-Key':key},cache:'no-store',signal:abort.signal});
+   if(!r.ok||!r.body)throw Error('Display stream unavailable');
+   reader=r.body.getReader();
+   const decoder=new TextDecoder();
+   let pending='';
+   for(;;){
+    const chunk=await reader.read();
+    if(chunk.done)break;
+    clearTimeout(deadline);deadline=setTimeout(()=>abort.abort(),9000);
+    pending+=decoder.decode(chunk.value,{stream:true});
+    let end;
+    while((end=pending.indexOf('\n'))>=0){
+     const n=JSON.parse(pending.slice(0,end));
+     pending=pending.slice(end+1);
+     if(n&&n.enabled){fastNative=n;redraw()}
+    }
+    if(pending.length>4096)throw Error('Invalid display frame');
+   }
+  }catch{}finally{
+   clearTimeout(deadline);abort.abort();if(reader)reader.releaseLock();
+   fastNative=null;redraw();
+  }
+  await new Promise(resolve=>setTimeout(resolve,300));
+ }
+ streamingNative=false;
+}
+
+const rows=names.map((name,i)=>{
+ const el=document.createElement('div');el.className='row';
+ el.innerHTML='<span></span><span><span class="radio-name"><span class="radio-label">'+name+'</span></span>' +'</span><span class="num">—</span><span class="num">—</span>';
+  if(i<2){
+  const marks=document.createElement('span');marks.className='audio-marks';
+  marks.innerHTML='<span>RX</span><span>MIC</span><span class="hold-led" title="Release minus to select MIC" aria-hidden="true">●</span>';
+  el.children[1].appendChild(marks);
+ }
+ if(i===dmeRow){
+  el.classList.add('dme-row');
+  const marks=document.createElement('span');marks.className='audio-marks';
+  marks.innerHTML='<span id="dme-mode"></span><span class="hold-led" title="Release minus to toggle DME HOLD" aria-hidden="true">●</span>';
+  el.children[1].appendChild(marks);el.children[2].classList.add('dme-value');el.children[3].classList.add('dme-value');
+ }else $('radios').appendChild(el);
+ if(i===xpdrRow){
+  const marks=document.createElement('span');marks.className='audio-marks';
+  marks.innerHTML='<span class="ident-status dme-active"></span><span class="hold-led" title="Release minus to trigger IDENT" aria-hidden="true">●</span>';
+  el.children[1].appendChild(marks);
+ }
+ if(i===baroRow){
+  el.classList.add('baro-row');
+  const marks=document.createElement('span');marks.className='audio-marks baro-badge';
+  marks.innerHTML='<span class="baro-status"></span><span class="hold-led" title="Release minus to toggle STD BARO" aria-hidden="true">●</span>';
+  el.children[1].appendChild(marks);
+ }
+ const led=el.querySelector('.hold-led');
+ if(led)el.querySelector('.radio-name').appendChild(led);
+ el.addEventListener('click',()=>{if((i!==dmeRow||dmeSelectable())&&(i!==baroRow||baroSelectable()))select(i)});return el;
+});
+function good(){return !!state?.ready&&Date.now()-last<3300}
+function fmt(v,i){return (v/1000).toFixed(i<2?3:2)}
+const simPicker=$('sim-picker');
+const simButtons={};
+for(const [id,title] of [['msfs','MSFS 2024'],['xp','X-Plane 12']]){
+ const b=document.createElement('button');b.type='button';
+ b.append(document.createTextNode(title),document.createElement('small'));
+ b.onclick=()=>chooseSim('choose',id);simPicker.appendChild(b);simButtons[id]=b;
+}
+$('change-sim').onclick=()=>chooseSim('deselect');
+function dmeSelectable(){return good()&&state.dme?.valid&&!state.dme.pairedOnly}
+function baroSelectable(){return good()&&state.baro?.valid}
+function roster(){return [...(dmeSelectable()?[0,1,2,3,dmeRow,xpdrRow]:[0,1,2,3,xpdrRow]),...(baroSelectable()?[baroRow]:[])]}
+function baroValue(p,inHg){return inHg?p.toFixed(2)+' inHg':Math.round(p*33.863886667)+' hPa'}
+function baroInputOK(d,inHg){
+ if(!/^\d{1,4}$/.test(d))return false;
+ let v=Number(d);
+ for(let i=d.length;i<=4;i++,v*=10){
+  const h=inHg?v*33.863886667/100:v;
+  if(h>=850&&h<=1100)return true;
+  if(h>1100)return false;
+ }
+ return false;
+}
+function sameBARO(a,b){return !!a&&!!b&&a.valid===b.valid&&a.std===b.std&&a.canWrite===b.canWrite&&a.canStd===b.canStd&&Math.abs(a.pressure-b.pressure)<=.00015}
+function move(delta){const list=roster(),i=list.indexOf(selection);select(list[(i+delta+list.length)%list.length])}
+function dmeValue(r){return r?.id?r.id+' '+r.nm.toFixed(1)+' NM':'—'}
+function redraw(){
+ const native=nativeDisplay();
+ const displayRow=native?native.row:selection, displayDigits=native?native.digits:digits;
+ const displayRejected=native?native.rejected:rejected;
+ $('native').hidden=!native;
+ $('native-reason').hidden=!native?.reason;
+ $('native-reason').textContent=native?.reason||'';
+ $('native').textContent=!native?'':(native.preview?'Preview · ':'')+(native.fault?'Keypad capture stopped. Restart RadioPad.':native.active?'● Keypad capture on':'○ Keypad capture off');
+ $('native').style.color=native?.active?'#c1e9be':'';
+ const ok=good(), d=ok&&state.dme?.valid?state.dme:null;
+ if(d&&!rows[dmeRow].isConnected)$('radios').insertBefore(rows[dmeRow],rows[xpdrRow]);
+ if(!d&&rows[dmeRow].isConnected)rows[dmeRow].remove();
+ if((!dmeSelectable()&&selection===dmeRow)||(!baroSelectable()&&selection===baroRow)){selection=0;digits='';rejected=false;}
+ for(let i=0;i<names.length;i++){
+  const r=rows[i], selected=i===displayRow&&(!native||native.active), edit=selected&&ok&&state.armed&&displayDigits!=='';
+  r.classList.toggle('selected',selected);
+  r.children[0].textContent=selected?'›':'';
+  if(i<2){
+   const marks=r.querySelector('.audio-marks');
+   const known=ok&&state.audio?.valid;
+   const rx=known&&state.audio.rx[i],mic=known&&state.audio.tx===i;
+   marks.children[0].className=rx?'rx-on':'';
+   marks.children[1].className=mic?'mic-on':'';
+   marks.title=known?('Receive '+(rx?'on':'off')+'; mic '+(mic?'selected':'not selected')):'Audio state unavailable';
+   marks.setAttribute('aria-label',marks.title);
+  }
+
+  if(i===dmeRow){
+   const mode=r.querySelector('#dme-mode');
+   mode.textContent=!d?'':d.pairedOnly?'Read-only':['NAV1','NAV2','HOLD'][d.mode]||'';
+   mode.classList.toggle('dme-active',!!d&&!d.pairedOnly&&!!mode.textContent);
+   r.children[2].textContent=d?.pairedOnly?'NAV1 '+dmeValue(d.rf[0]):dmeValue(d?.rf[0]);
+   r.children[3].textContent=d?.pairedOnly?'NAV2 '+dmeValue(d.rf[1]):d?.rf[0]?.freq?(d.rf[0].freq/1000).toFixed(2):'—';
+   continue;
+  }
+  if(i===baroRow){
+   const q=ok&&state.baro?.valid?state.baro:null, right=!!state?.baroRightInHg;
+   const badge=r.querySelector('.baro-status');
+   badge.textContent=!q?'':!q.canWrite?'Read-only':q.std?'STD':'';
+   badge.title=q&&!q.canWrite?'Read-only':'';
+   badge.classList.toggle('read-only',!!q&&!q.canWrite);
+   r.children[2].textContent=q?baroValue(q.pressure,!right):'—';
+   r.children[3].textContent=edit?displayDigits+(right?' inHg':' hPa'):q?baroValue(q.pressure,right):'—';
+   r.children[3].classList.toggle('editing',edit&&!displayRejected);
+   r.children[3].classList.toggle('rejected',edit&&displayRejected);
+   continue;
+  }
+  if(i===xpdrRow){
+   const code=r.children[2], mode=r.children[3], known=ok&&state.xpdr?.valid;
+   code.classList.toggle('editing',edit&&!displayRejected);
+   code.classList.toggle('rejected',edit&&displayRejected);
+   code.textContent=edit?displayDigits:known?state.xpdr.code:'—';
+   mode.textContent=known?state.xpdr.mode:'—';
+   r.querySelector('.ident-status').textContent=known&&state.xpdrIdent?.valid&&state.xpdrIdent.active?'IDENT':'';
+   code.setAttribute('aria-label','XPDR code '+code.textContent);
+   mode.setAttribute('aria-label','XPDR mode '+mode.textContent);
+   continue;
+  }
+  r.children[2].textContent=ok?fmt(state.radio[i*2],i):'—';
+  const standby=r.children[3];
+  standby.classList.toggle('editing',edit&&!displayRejected);
+  standby.classList.toggle('rejected',edit&&displayRejected);
+  standby.textContent=edit?displayDigits:ok?fmt(state.radio[i*2+1],i):'—';
+ }
+ const auto=!!state?.auto, chosen=!!state?.simId;
+ simPicker.hidden=!auto||chosen;
+ $('change-sim').hidden=!auto||!chosen;
+ $('change-sim').disabled=writing||blocked;
+ for(const [id,b] of Object.entries(simButtons)){
+  const c=state?.choices?.find(o=>o.id===id);
+  b.disabled=writing||blocked||!c?.available;
+  b.lastChild.textContent=c?.note||'Checking…';
+ }
+ $('entry').textContent=displayDigits?(displayRejected?'Rejected ':'Editing ')+names[displayRow]+(displayRow===xpdrRow?' code: ':displayRow===baroRow?' pressure: ':' standby: ')+displayDigits:'';
+ if(native)paintHold();
+ $('arm').disabled=writing||!ok||blocked;
+ $('arm').textContent=state?.armed&&ok?'Disarm':'Arm';
+ $('sim').textContent=auto&&!chosen?'Simulator detection':(state?.sim||'Local session')+' · '+(ok?(state.armed?'Armed':'Read-only'):'No current data');
+ $('status').textContent=notice||native?.notice||(native?.busy?'Waiting for simulator data…':'')||state?.status||'Waiting for simulator data…';
+}
+function paintHold(){
+ for(const i of [0,1,dmeRow,xpdrRow,baroRow])rows[i].querySelector('.hold-led').classList.toggle('hold-lit',nativeDisplay()?!!(nativeDisplay().active&&nativeDisplay().hold&&nativeDisplay().row===i):!!minus&&minus.row===i&&!!minus.qualified);
+}
+function cancelMinus(){
+ if(minus)clearTimeout(minus.timer);
+ minus=null;paintHold();
+}
+function validHold(press){
+ return !!press&&good()&&state.armed&&!writing&&selection===press.row&&(!digits||press.row===baroRow)&&document.hasFocus()&&focusVersion===press.focus&&
+    state.epoch===press.epoch&&state.radio.every((v,i)=>v===press.radio[i])&&
+    (press.row===dmeRow?dmeSelectable()&&state.dme.mode===press.mode&&state.dme.resume===press.resume:press.row===baroRow?baroSelectable()&&state.baro.canStd&&sameBARO(state.baro,press.baro)&&state.baroRightInHg===press.baroRightInHg:press.row===xpdrRow?identAvailable()&&sameXPDR(state.xpdr,press.xpdr)&&sameIdent(state.xpdrIdent,press.xpdrIdent):sameAudio(state.audio,press.audio));
+}
+function select(i){if(state?.native?.enabled)return;cancelMinus();if(writing)return;selection=i;digits='';rejected=false;notice='';redraw()}
+async function rpc(action){
+ const response=await fetch('/radio',{method:action?'POST':'GET',headers:{'X-RadioPad-Key':key,...(action?{'Content-Type':'application/json'}:{})},body:action?JSON.stringify(action):undefined,cache:'no-store',signal:AbortSignal.timeout(10500)});
+ if(!response.ok)throw Error('Local request rejected ('+response.status+').');
+ const next=await response.json();
+ if(state&&next.auto&&next.simId!==state.simId){cancelMinus();digits='';rejected=false;selection=0;notice='';}
+ if(digits&&state&&(next.epoch!==state.epoch||(selection===baroRow?(!sameBARO(next.baro,state.baro)||next.baroRightInHg!==state.baroRightInHg):selection===xpdrRow?!sameXPDR(next.xpdr,state.xpdr):(next.radio[selection*2+1]!==state.radio[selection*2+1]||next.radio[selection*2]!==state.radio[selection*2])))){digits='';notice='Cockpit setting changed. Entry cleared.'}
+ state=next;last=Date.now();
+ if(next.native?.enabled&&!streamingNative)void followNative();
+ if(minus&&!validHold(minus))cancelMinus();
+}
+async function poll(){
+ if(!writing && /^[a-f0-9]{64}$/.test(key)){
+  const read=rpc().then(()=>true,()=>{
+   state=null;digits='';rejected=false;cancelMinus();
+   if(!blocked)notice='No simulator data. Check whether RadioPad is still running.';
+   return false;
+  });
+  reading=read;
+  await read;
+  reading=null;redraw();
+ }
+ setTimeout(poll,650);
+}
+async function chooseSim(cmd,target=''){
+ if(!state?.auto||writing||blocked||!document.hasFocus())return;
+ const epoch=state.epoch, pending=reading, focus=focusVersion;
+ cancelMinus();digits='';rejected=false;notice='';writing=true;redraw();
+ try{
+  if(pending&&!await pending)return;
+  if(!state?.auto||state.epoch!==epoch||!document.hasFocus()||focus!==focusVersion)return;
+  await rpc({cmd,target,epoch});
+ }catch{notice='Could not select simulator. Wait for discovery and try again.';}
+ finally{writing=false;redraw()}
+}
+function sameIdent(a,b){return !!a&&!!b&&a.valid===b.valid&&a.active===b.active&&a.canTrigger===b.canTrigger}
+function identAvailable(){return !!state.xpdr?.valid&&state.xpdrIdent?.valid&&state.xpdrIdent.canTrigger&&!state.xpdrIdent.active&&['ON','ALT'].includes(state.xpdr.mode)}
+function sameXPDR(a,b){return !!a&&!!b&&a.valid===b.valid&&a.code===b.code&&a.mode===b.mode}
+function sameAudio(a,b){return !!a&&!!b&&a.valid===b.valid&&a.tx===b.tx&&a.rx[0]===b.rx[0]&&a.rx[1]===b.rx[1]}
+async function command(cmd,row=0,freq=0,code=''){
+ if(!document.hasFocus()||writing||!good()||blocked)return;
+ const action={cmd,row,freq,code,radio:state.radio,audio:state.audio,xpdr:state.xpdr,xpdrIdent:state.xpdrIdent,baro:state.baro,baroRightInHg:state.baroRightInHg,epoch:state.epoch,mode:state.dme?.mode||0,resume:state.dme?.resume??-1};
+ const focus=focusVersion, started=performance.now(), pending=reading;
+ writing=true;notice=pending?'Waiting for current simulator data…':'Sending change…';redraw();
+ try{
+  if(pending&&!await pending){notice='Change not sent: no current simulator data.';return}
+  if(!document.hasFocus()||focus!==focusVersion||performance.now()-started>2500||
+     !good()||state.epoch!==action.epoch||
+     (cmd!=='disarm'&&state.radio.some((v,i)=>v!==action.radio[i]))||
+     (cmd.startsWith('baro-')&&(!sameBARO(state.baro,action.baro)||state.baroRightInHg!==action.baroRightInHg))||
+     (cmd.startsWith('xpdr-')&&!sameXPDR(state.xpdr,action.xpdr))||
+     (cmd==='xpdr-ident'&&(!identAvailable()||!sameIdent(state.xpdrIdent,action.xpdrIdent)))||
+     (cmd.startsWith('dme-')&&(!dmeSelectable()||state.dme.mode!==action.mode||state.dme.resume!==action.resume))||
+     ((cmd==='rx'||cmd==='mic')&&!sameAudio(state.audio,action.audio))){
+   notice='Change not sent: cockpit state, connection or focus changed. Check the values and try again.';return;
+  }
+  notice=cmd==='mic'?'Selecting '+names[row]+' mic…':cmd==='xpdr-mode'?'Requesting next XPDR mode…':'Sending change…';redraw();
+  await rpc(action);
+  notice='';
+ }catch{state=null;last=0;blocked=true;notice='Change not confirmed. Check the cockpit and restart RadioPad.';}
+ finally{writing=false;redraw()}
+}
+$('arm').onclick=e=>{
+ if(e.detail>0)$('arm').blur();
+ cancelMinus();
+ if(!good())return;
+ if(state.armed){digits='';command('disarm');return}
+ if(confirm('Arm RadioPad for '+state.sim+'?\nConfirm stock C172 G1000 avionics are powered and this is the simulator you intend to control.\nSee START-HERE for alpha testing limitations.\n'+(state.native?.enabled?'While armed with Num Lock on, RadioPad claims the numeric keypad in any app; changes go only to the selected simulator. Both BACKSPACE keys are also claimed while capture is on.':'Only deliberate keypad entries in this focused tab send changes.')))command('arm')
+};
+function keypadKey(e){
+ switch(e.code){
+  case 'NumpadDivide':return '/';
+  case 'NumpadMultiply':return '*';
+  case 'NumpadAdd':return '+';
+  case 'NumpadSubtract':return '-';
+  case 'NumpadEnter':return 'Enter';
+ }
+ if(/^Numpad[0-9]$/.test(e.code)&&e.key===e.code.slice(-1))return e.key;
+ if(e.key==='00'&&(e.location===3||e.code==='Numpad00'))return '00';
+ return '';
+}
+document.addEventListener('keydown',e=>{
+ if(state?.native?.enabled||e.ctrlKey||e.altKey||e.metaKey||!document.hasFocus())return;
+ if(e.code==='NumpadDecimal' && (e.key==='.'||e.key===',') && good() && state.armed){e.preventDefault();return;}
+ const k=e.key==='Backspace'&&digits&&!writing?'Backspace':keypadKey(e);
+ if(!k)return;
+ e.preventDefault();
+ if(e.repeat&&k!=='Backspace')return;
+ if(k!=='-')cancelMinus();
+ if(k==='/'){move(-1);return}
+ if(k==='*'){move(1);return}
+ if(k==='Backspace'){digits=digits.slice(0,-1);rejected=false;if(!writing)notice='';redraw();return}
+ if(blocked||writing)return;
+ if(!good()||!state.armed){notice='Read-only. Arm RadioPad first.';redraw();return}
+
+ if(selection===dmeRow){
+  if(k==='+')command('dme-next',dmeRow);
+  if(k==='-'&&dmeSelectable()&&!minus)startMinus(e,true);
+  return;
+ }
+ if(selection===baroRow){
+  const q=state.baro;
+  if(!q?.valid)return;
+  if(k==='-'){if(q.canStd&&!minus){startMinus(e,false)}else if(!q.canStd){notice=q.stdNotice||'STD BARO control unavailable.';redraw()}return}
+  if(k==='+'&&(!digits||rejected)){digits='';rejected=false;command('baro-units',baroRow);return}
+  if(!q.canWrite){notice=q.writeNotice||'Pressure is read-only.';redraw();return}
+  if(/^\d{1,2}$/.test(k)){
+   if(rejected)digits='';
+   if(digits.length+k.length<=4)digits+=k;
+   rejected=false;notice='';redraw();return;
+  }
+  if((k==='+'||k==='Enter')&&digits){
+   if(!baroInputOK(digits,state.baroRightInHg)){rejected=true;notice='Pressure out of range. Type again, BACKSPACE to edit, / up or * down to discard and move.';redraw();return}
+   if(q.std){notice='Long-press minus to disengage STD BARO, then enter pressure.';redraw();return}
+   const d=digits;digits='';rejected=false;command(k==='+'?'baro-transfer':'baro-set',baroRow,0,d);
+  }
+  return;
+ }
+ if(selection===xpdrRow){
+  if(!state.xpdr?.valid){notice='Transponder data unavailable. Nothing sent.';redraw();return}
+  if(/^\d{1,2}$/.test(k)){
+   if(rejected)digits='';
+   if(digits.length+k.length>4){notice='XPDR allows four digits. BACKSPACE deletes.';redraw();return}
+   digits+=k;
+   rejected=!/^[0-7]+$/.test(digits);
+   notice=rejected?'Squawk digits must be 0–7. Nothing sent. Type again, BACKSPACE to edit, / up or * down to discard and move.':'';
+   redraw();return;
+  }
+  if(k==='Enter'&&digits){
+   if(!/^[0-7]{1,4}$/.test(digits)){rejected=true;notice='Squawk digits must be 0–7. Nothing sent. Type again, BACKSPACE to edit, / up or * down to discard and move.';redraw();return}
+   const code=digits.padEnd(4,'0');
+   digits='';rejected=false;command('xpdr-set',xpdrRow,0,code);return;
+  }
+  if(k==='+'&&!digits)command('xpdr-mode',xpdrRow);
+  if(k==='-'&&!digits&&!minus){if(identAvailable())startMinus(e,false);else {notice='IDENT unavailable or already active. Nothing sent.';redraw()}}
+  return;
+ }
+ if(/^\d{1,2}$/.test(k)){
+  if(rejected)digits='';
+  const limit=selection<2?6:5;
+  if(digits.length+k.length<=limit)digits+=k;
+  rejected=false;notice='';redraw();return;
+ }
+ if(!['+','-','Enter'].includes(k))return;
+ if(digits){
+  if(k==='-')return;
+  const n=selection<2?6:5;
+  const v=Number(digits.padEnd(n,'0'))*(selection<2?1:10);
+  if(digits.length<3||(selection<2?(v<118000||v>136990||v%5||v%25===20):(v<108000||v>117950||v%50))){
+   rejected=true;
+   notice=(selection<2?'Invalid COM channel.':'Invalid NAV frequency.')+' Nothing sent. Type again, BACKSPACE to edit, / up or * down to discard and move.';
+   redraw();return;
+  }
+  digits='';rejected=false;command(k==='+'?'transfer':'set',selection,v);return;
+ }
+ if(k==='+')command('swap',selection);
+ if(k==='-'&&selection<2&&!minus){
+  if(!state.audio?.valid){notice='Audio state unavailable. Nothing sent.';redraw();return}
+  startMinus(e,false);
+ }
+},true);
+function startMinus(e,dme){
+ minus={row:selection,epoch:state.epoch,radio:state.radio,audio:state.audio,start:performance.now(),focus:focusVersion,code:e.code,
+       xpdr:state.xpdr,xpdrIdent:state.xpdrIdent,baro:state.baro,baroRightInHg:state.baroRightInHg,hold:selection===xpdrRow?(state.xpdrIdentTriggerDelayMs||600):selection===baroRow?(state.stdBaroToggleDelayMs||600):dme?(state.dmeHoldMs||900):(state.micSelectDelayMs||300),mode:state.dme?.mode,resume:state.dme?.resume};
+ const press=minus;
+ press.timer=setTimeout(()=>{
+  if(minus!==press)return;
+  if(!validHold(press)){cancelMinus();return;}
+  press.qualified=true;paintHold();
+ },press.hold);
+}
+document.addEventListener('keyup',e=>{
+ if(e.code!=='NumpadSubtract')return;
+ const press=minus;cancelMinus();
+ if(!press)return;
+ e.preventDefault();
+ if(e.code!==press.code||e.ctrlKey||e.altKey||e.metaKey||!validHold(press)){
+  notice='Change cancelled: cockpit or focus changed.';redraw();return;
+ }
+ const long=press.qualified||performance.now()-press.start>=press.hold;
+ if(press.row===xpdrRow){if(long)command('xpdr-ident',xpdrRow);return;}
+ if(press.row===baroRow){
+   if(long){digits='';rejected=false;command('baro-std',baroRow)}
+   return;
+ }
+ command(press.row===dmeRow?(long&&press.mode===2?'dme-release':'dme-hold'):(long?'mic':'rx'),press.row);
+},true);
+document.addEventListener('visibilitychange',()=>{if(document.hidden){focusVersion++;cancelMinus()}});
+window.addEventListener('blur',()=>{focusVersion++;cancelMinus();digits='';rejected=false;redraw()});
+if(!/^[a-f0-9]{64}$/.test(key)){notice='Please use the private local URL shown by the launcher.';redraw()}else poll();
+</script>
+</html>
